@@ -125,7 +125,8 @@ pub struct PlacedWord {
     pub y: f32,
     pub rotation: f32,
     pub color: String,
-    /// 是否为竖排正写
+    /// 是否为竖排正写：字保持正的，自上而下一字一格。此时 `rotation` 为 0，
+    /// `to_svg` 按每个字的格子逐字落点。
     pub is_vertical: bool,
     /// 该词在画布上占到的范围（含碰撞用的 padding）
     pub bounds: Bounds,
@@ -335,7 +336,14 @@ impl WordCloudBuilder {
         self
     }
 
-    /// 是否开启竖排正写（将 90 度旋转的词改为文字直立但竖向排列）
+    /// 是否开启竖排正写：字保持正的，自上而下排成一列。
+    ///
+    /// 只作用于角度为 ±90° 的词，并且这个词必须全由汉字、假名、谚文、全角字母数字
+    /// 这类「方块字」组成；含拉丁字母、数字、标点的词（以及含片假名长音符「ー」的词）
+    /// 没有「正着竖排」这回事，仍按 `angles` 里给的角度旋转，不会一个字母一行地堆起来。
+    ///
+    /// 竖排词的每个字由库自己定位，碰撞图用的也是真实字形，间距规则与横排一致，
+    /// 不依赖渲染器对 `writing-mode` 的实现。
     pub fn vertical_writing(mut self, enable: bool) -> Self {
         self.vertical_writing = enable;
         self
@@ -570,8 +578,9 @@ impl WordCloudBuilder {
         padding: u32,
         rng: &mut ChaCha8Rng,
     ) -> Option<Placement> {
-        // 判断是否触发竖排正写逻辑：开启了选项，且角度接近 90 或 -90 度
-        let is_vertical = self.vertical_writing && (angle.abs() - 90.0).abs() < 1.0;
+        // 判断是否触发竖排正写逻辑：开启了选项，角度接近 90 或 -90 度，且整个词都是方块字
+        let is_vertical =
+            self.vertical_writing && (angle.abs() - 90.0).abs() < 1.0 && is_upright_text(text);
 
         let sprite = rasterize_text(text, font_size, angle, font, padding, is_vertical);
 
@@ -773,6 +782,42 @@ struct Placement {
     bounds: Bounds,
 }
 
+/// 竖排词里相邻两字的中心距，按字号的倍数算。
+///
+/// 方块字的字面框是正方形，取 1 倍就是横排时的字距。碰撞图（[`rasterize_text`]）与
+/// 输出（[`WordCloud::to_svg`]）都按它给每个字定位，两边必须是同一个值。
+const VERTICAL_PITCH: f32 = 1.0;
+
+fn vertical_pitch(font_size: f32) -> f32 {
+    font_size * VERTICAL_PITCH
+}
+
+/// 方块字：字面是个正方形，正着竖排、横排都认得——汉字、假名、谚文与全角字母数字。
+///
+/// 片假名长音符「ー」不算：它竖排时要转 90°，这里不做字形替换，所以含它的词按普通
+/// 旋转处理。
+fn is_upright_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3005}'..='\u{3007}'      // 々 〆 〇
+        | '\u{3041}'..='\u{3096}'    // 平假名
+        | '\u{30A1}'..='\u{30FA}'    // 片假名（不含 ー）
+        | '\u{3400}'..='\u{4DBF}'    // 汉字扩展 A
+        | '\u{4E00}'..='\u{9FFF}'    // 汉字基本区
+        | '\u{AC00}'..='\u{D7A3}'    // 谚文音节
+        | '\u{F900}'..='\u{FAFF}'    // 兼容汉字
+        | '\u{FF10}'..='\u{FF19}'    // 全角数字
+        | '\u{FF21}'..='\u{FF3A}'    // 全角大写字母
+        | '\u{FF41}'..='\u{FF5A}'    // 全角小写字母
+        | '\u{20000}'..='\u{2FA1F}'  // 汉字扩展 B 及以后
+    )
+}
+
+/// 整个词都是方块字，才有「正着竖排」可言。
+fn is_upright_text(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(is_upright_char)
+}
+
 fn rasterize_text(
     text: &str,
     size: f32,
@@ -802,46 +847,36 @@ fn rasterize_text(
 
     // 2. 变换参数与布局计算
     let padding_f = padding as f32;
-    let unrotated_w;
-    let unrotated_h;
+    let line_height = metrics.new_line_size.ceil();
+    let pitch = vertical_pitch(size);
+    let glyph_count = glyphs.len() as f32;
 
-    // 竖排模式下的 cell 尺寸（需要先计算，后续字符定位会用到）
-    let vertical_cell_width: f32;
-    let vertical_cell_height: f32;
-
-    if vertical_layout {
-        // 找出最大的字形宽度
-        let max_glyph_width = glyphs
+    let (unrotated_w, unrotated_h) = if vertical_layout {
+        // 竖排：一列，列宽取最宽的字，列高是字数 × 字距。四周多留半个字：碰撞用的是
+        // 字形膨胀 padding 之后的像素，字形偶尔会探出字面框，盒子不能把它们裁掉。
+        let column = glyphs
             .iter()
-            .map(|(_, gm, _)| gm.width as f32)
-            .fold(0.0f32, f32::max);
-
-        // cell 尺寸计算逻辑：
-        // 1. 宽度：取 size 和最大字形宽度的较大值，确保能容纳所有字符，并作为列宽基准。
-        vertical_cell_width = max_glyph_width.max(size);
-
-        // 2. 高度：直接使用 size * 1.15。
-        vertical_cell_height = size * 1.15;
-
-        // 竖排模式：
-        // 宽度 = cell_width + padding * 2
-        // 高度 = cell_height × 字符数 + padding * 2
-        unrotated_w = vertical_cell_width + padding_f * 2.0;
-        unrotated_h = (text.chars().count() as f32 * vertical_cell_height) + padding_f * 2.0;
+            .map(|(_, gm, _)| gm.advance_width)
+            .fold(size, f32::max);
+        let margin = padding_f + (size * 0.5).ceil();
+        (
+            column.ceil() + margin * 2.0,
+            glyph_count * pitch + margin * 2.0,
+        )
     } else {
-        // 横排模式（默认）
-        vertical_cell_width = 0.0;
-        vertical_cell_height = 0.0;
-        unrotated_w = total_width.ceil() + padding_f * 2.0;
-        unrotated_h = metrics.new_line_size.ceil() + padding_f * 2.0;
-    }
+        // 横排（默认）
+        (
+            total_width.ceil() + padding_f * 2.0,
+            line_height + padding_f * 2.0,
+        )
+    };
 
-    // 旋转中心 (Geometric Center)
+    // 旋转中心 (Geometric Center)。SVG 里词的锚点就在这里。
     let cx = unrotated_w / 2.0;
     let cy = unrotated_h / 2.0;
 
     let (sin, cos) = if vertical_layout {
-        // 竖排正写：不旋转字符（相当于0度）
+        // 竖排正写：字不旋转，是排版方向变了
         (0.0, 1.0)
     } else {
         // 正常旋转
@@ -886,69 +921,48 @@ fn rasterize_text(
     let mut tight_min_y = i32::MAX;
     let mut tight_max_y = i32::MIN;
 
-    let base_x = padding_f;
-    let base_y = padding_f + metrics.ascent;
+    // 基线到盒子中心的距离。SVG 用 `dominant-baseline: central`，横排、竖排共用。
+    let baseline_below_center = metrics.ascent - line_height / 2.0;
 
-    if vertical_layout {
-        // 竖排模式：填充每个字符的完整 cell 区域
-        // 这样可以防止"中文叠加在英文上"或"英文叠加在英文上"的问题
-        // 因为每个字符都会占据一个完整的 cell_width × cell_height 空间
-        for (i, _) in glyphs.iter().enumerate() {
-            let cell_x = padding_f;
-            let cell_y = padding_f + (i as f32 * vertical_cell_height);
+    for (i, (offset_x, glyph_metrics, bitmap)) in glyphs.iter().enumerate() {
+        // 字形墨迹左上角在旋转前坐标系里的位置，与 `to_svg` 里的落点一一对应：
+        // 横排整词从左到右按 advance 累加；竖排每个字各占一格，在格里水平居中
+        // （`text-anchor: middle` 按这个字自己的 advance 居中），格心沿 y 轴等距排开。
+        let (char_left, baseline) = if vertical_layout {
+            let cell_center_y = cy + (i as f32 + 0.5 - glyph_count / 2.0) * pitch;
+            (
+                cx - glyph_metrics.advance_width / 2.0 + glyph_metrics.xmin as f32,
+                cell_center_y + baseline_below_center,
+            )
+        } else {
+            (
+                padding_f + offset_x + glyph_metrics.xmin as f32,
+                cy + baseline_below_center,
+            )
+        };
+        let char_top = baseline - glyph_metrics.height as f32 - glyph_metrics.ymin as f32;
 
-            // 遍历整个 cell 区域的每一行
-            for row in 0..(vertical_cell_height as i32) {
-                let oy = cell_y + row as f32;
-
-                // 遍历整个 cell 宽度
-                for col in 0..(vertical_cell_width as i32) {
-                    let ox = cell_x + col as f32;
+        for y in 0..glyph_metrics.height {
+            for x in 0..glyph_metrics.width {
+                if bitmap[y * glyph_metrics.width + x] > 10 {
+                    let ox = char_left + x as f32;
+                    let oy = char_top + y as f32;
                     let (rx, ry) = transform(ox, oy);
 
                     let fx = (rx - min_x).round() as i32;
                     let fy = (ry - min_y).round() as i32;
 
-                    // 对于竖排模式，不需要额外的 padding 扩展，因为我们已经填充了整个 cell
-                    // 但为了保持与横排模式的一致性，仍然可以添加少量 padding
-                    if fx >= 0 && fy >= 0 && fx < buf_width && fy < buf_height {
-                        pixels.push((fx, fy));
-                        tight_min_x = tight_min_x.min(fx);
-                        tight_max_x = tight_max_x.max(fx);
-                        tight_min_y = tight_min_y.min(fy);
-                        tight_max_y = tight_max_y.max(fy);
-                    }
-                }
-            }
-        }
-    } else {
-        // 横排模式：按字符实际像素填充
-        for (offset_x, glyph_metrics, bitmap) in glyphs.iter() {
-            let char_left = base_x + offset_x + glyph_metrics.xmin as f32;
-            let char_top = base_y - glyph_metrics.height as f32 - glyph_metrics.ymin as f32;
-
-            for y in 0..glyph_metrics.height {
-                for x in 0..glyph_metrics.width {
-                    if bitmap[y * glyph_metrics.width + x] > 10 {
-                        let ox = char_left + x as f32;
-                        let oy = char_top + y as f32;
-                        let (rx, ry) = transform(ox, oy);
-
-                        let fx = (rx - min_x).round() as i32;
-                        let fy = (ry - min_y).round() as i32;
-
-                        let pad = padding as i32;
-                        for py in -pad..=pad {
-                            for px in -pad..=pad {
-                                let px_x = fx + px;
-                                let px_y = fy + py;
-                                if px_x >= 0 && px_y >= 0 && px_x < buf_width && px_y < buf_height {
-                                    pixels.push((px_x, px_y));
-                                    tight_min_x = tight_min_x.min(px_x);
-                                    tight_max_x = tight_max_x.max(px_x);
-                                    tight_min_y = tight_min_y.min(px_y);
-                                    tight_max_y = tight_max_y.max(px_y);
-                                }
+                    let pad = padding as i32;
+                    for py in -pad..=pad {
+                        for px in -pad..=pad {
+                            let px_x = fx + px;
+                            let px_y = fy + py;
+                            if px_x >= 0 && px_y >= 0 && px_x < buf_width && px_y < buf_height {
+                                pixels.push((px_x, px_y));
+                                tight_min_x = tight_min_x.min(px_x);
+                                tight_max_x = tight_max_x.max(px_x);
+                                tight_min_y = tight_min_y.min(px_y);
+                                tight_max_y = tight_max_y.max(px_y);
                             }
                         }
                     }
@@ -1073,6 +1087,11 @@ impl WordCloud {
     }
 
     pub fn to_svg(&self) -> String {
+        self.svg_document(&self.words, true)
+    }
+
+    /// 把 `words` 画成一份 SVG 文档。`background` 为假时不画底色，只留透明背景。
+    fn svg_document(&self, words: &[PlacedWord], background: bool) -> String {
         let mut svg = String::with_capacity(8192);
         let view = self.viewport;
 
@@ -1081,10 +1100,12 @@ impl WordCloud {
             view.width, view.height, view.x, view.y, view.width, view.height
         ));
 
-        svg.push_str(&format!(
-            r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{}"/>"#,
-            view.x, view.y, view.width, view.height, self.background
-        ));
+        if background {
+            svg.push_str(&format!(
+                r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{}"/>"#,
+                view.x, view.y, view.width, view.height, self.background
+            ));
+        }
 
         // SVG Styling: 使用 central 基线对齐，对于垂直/旋转混合排版通常比 middle 更稳健
         svg.push_str(&format!(
@@ -1092,27 +1113,38 @@ impl WordCloud {
             escape_xml(&self.font_family)
         ));
 
-        for word in &self.words {
-            // 如果是竖排正写模式，需要添加 vertical-rl 样式
-            // writing-mode: vertical-rl 让文字从上到下排列
-            // text-orientation: upright 让字符保持直立（不旋转90度）
-            // glyph-orientation-vertical: 0deg 兼容性补充
-            let style = if word.is_vertical {
-                r#" style="writing-mode: vertical-rl; text-orientation: upright; glyph-orientation-vertical: 0deg;""#
+        for word in words {
+            if word.is_vertical {
+                // 竖排正写：每个字一个 tspan，各带绝对坐标，在自己的格子里居中。
+                // 不用 `writing-mode: vertical-rl`——渲染器对它的字距、对 `text-orientation`
+                // 的支持各不相同（resvg 就不认 upright），布局那边没法知道它真正排在哪。
+                // 逐字落点，布局与输出才是同一份坐标，碰撞图里留出的位置就是字真正的位置。
+                let pitch = vertical_pitch(word.font_size);
+                let count = word.text.chars().count() as f32;
+                svg.push_str(&format!(
+                    r#"<text fill="{}" font-size="{:.1}">"#,
+                    word.color, word.font_size
+                ));
+                for (i, ch) in word.text.chars().enumerate() {
+                    svg.push_str(&format!(
+                        r#"<tspan x="{:.1}" y="{:.1}">{}</tspan>"#,
+                        word.x,
+                        word.y + (i as f32 + 0.5 - count / 2.0) * pitch,
+                        escape_xml(ch.encode_utf8(&mut [0; 4]))
+                    ));
+                }
+                svg.push_str("</text>");
             } else {
-                ""
-            };
-
-            svg.push_str(&format!(
-                r#"<text transform="translate({:.1},{:.1}) rotate({:.1})" fill="{}" font-size="{:.1}"{}>{}</text>"#,
-                word.x,
-                word.y,
-                word.rotation,
-                word.color,
-                word.font_size,
-                style,
-                escape_xml(&word.text)
-            ));
+                svg.push_str(&format!(
+                    r#"<text transform="translate({:.1},{:.1}) rotate({:.1})" fill="{}" font-size="{:.1}">{}</text>"#,
+                    word.x,
+                    word.y,
+                    word.rotation,
+                    word.color,
+                    word.font_size,
+                    escape_xml(&word.text)
+                ));
+            }
         }
 
         svg.push_str("</svg>");
@@ -1120,7 +1152,18 @@ impl WordCloud {
     }
 
     pub fn to_png(&self, scale: f32) -> Result<Vec<u8>, Error> {
-        let svg_content = self.to_svg();
+        self.render(&self.to_svg(), scale, true)?
+            .encode_png()
+            .map_err(|e| Error::Render(e.to_string()))
+    }
+
+    /// 把一份 SVG 文档按 `scale` 倍栅格化；`fill_background` 为假时保持透明底。
+    fn render(
+        &self,
+        svg_content: &str,
+        scale: f32,
+        fill_background: bool,
+    ) -> Result<Pixmap, Error> {
         let mut fontdb = usvg::fontdb::Database::new();
 
         fontdb.load_font_source(usvg::fontdb::Source::Binary(Arc::new(
@@ -1134,7 +1177,7 @@ impl WordCloud {
         };
 
         let tree =
-            usvg::Tree::from_str(&svg_content, &options).map_err(|e| Error::Svg(e.to_string()))?;
+            usvg::Tree::from_str(svg_content, &options).map_err(|e| Error::Svg(e.to_string()))?;
         let size = tree.size().to_int_size();
         let out_width = (size.width() as f32 * scale).max(1.0) as u32;
         let out_height = (size.height() as f32 * scale).max(1.0) as u32;
@@ -1142,16 +1185,14 @@ impl WordCloud {
         let mut pixmap = Pixmap::new(out_width, out_height)
             .ok_or_else(|| Error::Render("Failed to create pixel buffer".into()))?;
 
-        if let Some(color) = parse_hex_color(&self.background) {
+        if fill_background && let Some(color) = parse_hex_color(&self.background) {
             pixmap.fill(color);
         }
 
         let transform = Transform::from_scale(scale, scale);
         resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-        pixmap
-            .encode_png()
-            .map_err(|e| Error::Render(e.to_string()))
+        Ok(pixmap)
     }
 }
 
@@ -1265,6 +1306,229 @@ mod tests {
                 height: 600,
             }
         );
+    }
+
+    /// 中英夹杂的一批词，权重拉开，竖排、横排、侧放都会遇到。
+    fn mixed_words() -> Vec<WordInput> {
+        let words = [
+            "小米粥",
+            "游戏",
+            "Cronus",
+            "最初",
+            "assassin",
+            "大佬",
+            "妄想",
+            "KARA",
+            "乌龙",
+            "声音",
+            "风信子",
+            "Anna",
+            "语音版",
+            "老师",
+            "奶油",
+            "求教",
+            "可爱",
+            "安娜",
+            "LV",
+            "神奇",
+            "魔法师",
+            "笨蛋",
+            "团子",
+            "嗓子",
+            "Rust编程",
+            "说话",
+            "晚上",
+            "喜欢",
+            "九段",
+            "新人",
+            "还有",
+            "好听",
+            "姐姐",
+            "传奇",
+            "摸摸",
+            "你好",
+            "国庆",
+            "厉害",
+            "游戏机",
+            "水晶",
+            "蝴蝶",
+            "睡觉",
+            "开始",
+            "dich",
+            "hhh",
+            "早上好",
+        ];
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| WordInput::new(*w, 100.0 - i as f32 * 2.0))
+            .collect()
+    }
+
+    fn mixed_cloud(vertical: bool, angles: Vec<f32>) -> WordCloud {
+        WordCloudBuilder::new()
+            .size(800, 600)
+            .seed(7)
+            .angles(angles)
+            .vertical_writing(vertical)
+            .build(&mixed_words())
+            .unwrap()
+    }
+
+    /// 把一个词单独渲染在透明底上，返回它「墨迹」（透明度过半）的像素下标。
+    fn ink_of(cloud: &WordCloud, word: &PlacedWord) -> Vec<usize> {
+        let svg = cloud.svg_document(std::slice::from_ref(word), false);
+        let pixmap = cloud.render(&svg, 1.0, false).unwrap();
+        pixmap
+            .pixels()
+            .iter()
+            .enumerate()
+            .filter(|(_, px)| px.alpha() >= 128)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 被两个以上的词同时涂上的像素数。
+    fn overlapping_pixels(cloud: &WordCloud, words: &[PlacedWord]) -> usize {
+        let mut covered = vec![0u8; (cloud.viewport.width * cloud.viewport.height) as usize];
+        for word in words {
+            for i in ink_of(cloud, word) {
+                covered[i] = covered[i].saturating_add(1);
+            }
+        }
+        covered.iter().filter(|&&n| n > 1).count()
+    }
+
+    #[test]
+    fn upright_text_is_only_whole_words_of_square_characters() {
+        for upright in [
+            "内存",
+            "安",
+            "ひらがな",
+            "ゲム",
+            "한글",
+            "々",
+            "𠀀",
+            "ＡＢ１",
+        ] {
+            assert!(is_upright_text(upright), "{upright} 应当可以正着竖排");
+        }
+        for rotated in [
+            "",
+            "Rust",
+            "内存a",
+            "Rust编程",
+            "ゲーム",
+            "内 存",
+            "内存。",
+            "a1",
+        ] {
+            assert!(!is_upright_text(rotated), "{rotated:?} 不该正着竖排");
+        }
+    }
+
+    #[test]
+    fn vertical_writing_only_stands_square_character_words_upright() {
+        // 内置字体只覆盖中文与拉丁字符，假名、谚文没有字形、排不出来，它们的判定
+        // 留给 `upright_text_is_only_whole_words_of_square_characters`。
+        let words = ["内存安全", "高性能", "Rust", "Rust编程", "v2.0"];
+        let inputs: Vec<_> = words.iter().map(|w| WordInput::new(*w, 50.0)).collect();
+        let cloud = WordCloudBuilder::new()
+            .seed(3)
+            .font_size_range(20.0, 40.0)
+            .angles(vec![-90.0])
+            .vertical_writing(true)
+            .build(&inputs)
+            .unwrap();
+        assert_eq!(cloud.words.len(), words.len(), "每个词都该排得下");
+        let find = |text: &str| cloud.words.iter().find(|w| w.text == text).unwrap();
+
+        for upright in ["内存安全", "高性能"] {
+            let word = find(upright);
+            assert!(word.is_vertical, "{upright}");
+            assert_eq!(word.rotation, 0.0, "{upright}");
+        }
+        // 其余的词没有「正着竖排」，照 angles 旋转。
+        for rotated in ["Rust", "Rust编程", "v2.0"] {
+            let word = find(rotated);
+            assert!(!word.is_vertical, "{rotated}");
+            assert_eq!(word.rotation, -90.0, "{rotated}");
+        }
+    }
+
+    #[test]
+    fn vertical_words_are_drawn_glyph_by_glyph_at_the_pitch_the_layout_used() {
+        let cloud = WordCloudBuilder::new()
+            .seed(3)
+            .angles(vec![90.0])
+            .vertical_writing(true)
+            .build(&[WordInput::new("内存安全", 50.0)])
+            .unwrap();
+        let word = &cloud.words[0];
+        assert!(word.is_vertical);
+
+        let svg = cloud.to_svg();
+        // 不靠渲染器自己的竖排：没有 writing-mode，一个字一个 tspan。
+        assert!(!svg.contains("writing-mode"));
+        assert_eq!(svg.matches("<tspan").count(), 4);
+
+        let ys: Vec<f32> = svg
+            .split("<tspan")
+            .skip(1)
+            .map(|t| {
+                let y = t.split("y=\"").nth(1).unwrap();
+                y.split('"').next().unwrap().parse().unwrap()
+            })
+            .collect();
+        let pitch = vertical_pitch(word.font_size);
+        for pair in ys.windows(2) {
+            assert!((pair[1] - pair[0] - pitch).abs() < 0.2, "{ys:?}");
+        }
+        // 四个字关于词的锚点上下对称。
+        assert!((ys[0] + ys[3] - 2.0 * word.y).abs() < 0.2, "{ys:?}");
+    }
+
+    #[test]
+    fn placed_words_never_overlap() {
+        // 角度里 ±90° 的词，开竖排时方块字正着竖排、其余侧放；不开竖排时全部侧放。
+        for vertical in [true, false] {
+            let cloud = mixed_cloud(vertical, vec![0.0, -90.0, 90.0]);
+            assert!(cloud.words.len() > 30, "词太少，测不出什么");
+            if vertical {
+                assert!(cloud.words.iter().any(|w| w.is_vertical));
+            }
+            assert_eq!(
+                overlapping_pixels(&cloud, &cloud.words),
+                0,
+                "vertical_writing = {vertical}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_overlap_check_can_actually_see_an_overlap() {
+        // 防止上面那条测试空转：同一个词画两遍必然重叠。
+        let cloud = mixed_cloud(true, vec![0.0, -90.0]);
+        let word = cloud.words[0].clone();
+        assert!(overlapping_pixels(&cloud, &[word.clone(), word]) > 0);
+    }
+
+    #[test]
+    fn ink_stays_inside_the_bounds_the_layout_reserved() {
+        // 布局预留的范围（含 padding）必须把渲染出来的字全部装下，否则碰撞图就在撒谎。
+        let cloud = mixed_cloud(true, vec![0.0, -90.0, 90.0]);
+        let width = cloud.viewport.width as usize;
+        for word in &cloud.words {
+            let b = word.bounds;
+            for i in ink_of(&cloud, word) {
+                let (x, y) = ((i % width) as u32, (i / width) as u32);
+                assert!(
+                    x >= b.x && x < b.right() && y >= b.y && y < b.bottom(),
+                    "{} 的墨迹 ({x},{y}) 落在预留范围 {b:?} 之外",
+                    word.text
+                );
+            }
+        }
     }
 
     #[test]

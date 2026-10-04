@@ -10,7 +10,7 @@ Rust 词云库：把带权重的词语排布为 SVG 或 PNG 词云图片
 
 ```toml
 [dependencies]
-araea-wordcloud = "0.1.13"
+araea-wordcloud = "0.1.14"
 ```
 
 ## 快速使用
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `font_size_range(min, max)` | 字号范围，min 不小于 4，默认 10–100 |
 | `angles(Vec<f32>)` | 可选旋转角度，默认 `[0.0]` |
 | `seed(u64)` | 固定随机种子以复现布局 |
-| `vertical_writing(bool)` | 竖排正写（CJK），默认关 |
+| `vertical_writing(bool)` | 竖排正写：±90° 的方块字词，字保持正、自上而下成列；默认关 |
 | `trim(bool)` | 裁到内容边界，默认关 |
 | `trim_margin(u32)` | 裁切后的留白像素，默认 0 |
 | `build(&[WordInput])` | 生成 `WordCloud` |
@@ -60,6 +60,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 空词与权重不大于 0 的词会被忽略；过滤后没有有效词时 `build` / `generate` 返回 `Error::Input`。
 
 放不进画布的词会被跳过，不报错。
+
+`vertical_writing` 只作用于角度为 ±90° 且整词都是汉字、假名、谚文或全角字母数字的词。含拉丁字母、数字、标点的词，以及含片假名长音符「ー」的词，仍按 `angles` 旋转。竖排词的每个字由库自己定位，与横排用同一套碰撞与间距规则，SVG 里不依赖 `writing-mode`。
 
 内置字体为 HarmonyOS Sans SC Bold，主要覆盖中文与拉丁字符；其他文字用 `font` 替换。
 
